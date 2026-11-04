@@ -1,0 +1,149 @@
+services:
+  flight-db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: flight
+      POSTGRES_USER: flight
+      POSTGRES_PASSWORD: flight
+    volumes:
+      - flight-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flight -d flight"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  booking-db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: booking
+      POSTGRES_USER: booking
+      POSTGRES_PASSWORD: booking
+    volumes:
+      - booking-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U booking -d booking"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  redis-master:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--replica-announce-ip", "redis-master"]
+    volumes:
+      - redis-master:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  redis-replica:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--replicaof", "redis-master", "6379", "--replica-announce-ip", "redis-replica"]
+    depends_on:
+      redis-master:
+        condition: service_healthy
+    volumes:
+      - redis-replica:/data
+
+  sentinel-1: &sentinel
+    image: redis:7.4-alpine
+    command: ["sh", "-c", "cp /etc/redis/sentinel.conf /data/sentinel.conf && exec redis-server /data/sentinel.conf --sentinel"]
+    volumes:
+      - ./deploy/sentinel.conf:/etc/redis/sentinel.conf:ro
+    depends_on:
+      redis-master:
+        condition: service_healthy
+      redis-replica:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "26379", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  sentinel-2:
+    <<: *sentinel
+
+  sentinel-3:
+    <<: *sentinel
+
+  flight:
+    build:
+      context: .
+      args:
+        SERVICE: flight
+    environment:
+      DATABASE_URL: postgres://flight:flight@flight-db:5432/flight?sslmode=disable
+      GRPC_API_KEY: ${GRPC_API_KEY:-homework-secret}
+      REDIS_MASTER_NAME: mymaster
+      REDIS_SENTINELS: sentinel-1:26379,sentinel-2:26379,sentinel-3:26379
+    ports:
+      - "127.0.0.1:50051:50051"
+    depends_on:
+      flight-db:
+        condition: service_healthy
+      sentinel-1:
+        condition: service_healthy
+      sentinel-2:
+        condition: service_healthy
+      sentinel-3:
+        condition: service_healthy
+
+  booking:
+    build:
+      context: .
+      args:
+        SERVICE: booking
+    environment:
+      DATABASE_URL: postgres://booking:booking@booking-db:5432/booking?sslmode=disable
+      GRPC_API_KEY: ${GRPC_API_KEY:-homework-secret}
+      FLIGHT_GRPC_ADDR: flight:50051
+    ports:
+      - "8080:8080"
+    depends_on:
+      booking-db:
+        condition: service_healthy
+      flight:
+        condition: service_started
+    stop_grace_period: 30s
+
+  swagger-ui:
+    image: swaggerapi/swagger-ui:latest
+    environment:
+      SWAGGER_JSON_URL: /openapi.yaml
+      TRY_IT_OUT_ENABLED: "true"
+      VALIDATOR_URL: none
+    ports:
+      - "127.0.0.1:8081:8080"
+    volumes:
+      - ./api/openapi.yaml:/usr/share/nginx/html/openapi.yaml:ro
+      - ./deploy/swagger.conf.template:/etc/nginx/templates/default.conf.template:ro
+    depends_on:
+      booking:
+        condition: service_started
+
+  grpc-ui:
+    image: ghcr.io/fullstorydev/grpcui:latest
+    command:
+      - -plaintext
+      - -import-path=/protos
+      - -proto=flight.proto
+      - -connect-fail-fast=false
+      - -connect-timeout=30
+      - "-default-header=x-api-key:"
+      - flight:50051
+    ports:
+      - "127.0.0.1:8082:8080"
+    volumes:
+      - ./api:/protos:ro
+    depends_on:
+      flight:
+        condition: service_started
+
+volumes:
+  flight-db:
+  booking-db:
+  redis-master:
+  redis-replica:
