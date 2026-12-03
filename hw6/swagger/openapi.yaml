@@ -1,0 +1,190 @@
+openapi: 3.0.3
+info:
+  title: Smart Warehouse API
+  version: 1.0.0
+  description: |
+    Публикуйте складские события и проверяйте состояние HTTP-сервисов.
+    Для демонстрации начните с приёмки в SWAGGER-A. Примеры используют один SKU,
+    поэтому после приёмки можно проверить резерв, перемещение и отгрузку.
+    При повторном прохождении примеров заказа поменяйте order_id.
+tags:
+  - name: WMS
+    description: Публикация складских событий
+  - name: Мониторинг
+    description: Health и метрики WMS и consumer
+paths:
+  /events:
+    post:
+      tags: [WMS]
+      operationId: publishEvent
+      summary: Отправить складское событие
+      description: |
+        WMS заполняет event_id и occurred_at, если их опустить. Для проверки дубликата
+        отправьте тот же запрос с event_id из первого ответа.
+        Kafka подтверждает публикацию, а consumer обрабатывает событие асинхронно.
+      servers:
+        - url: /producer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Event'
+            examples:
+              receiveV1:
+                summary: Приёмка V1
+                value: {event_type: PRODUCT_RECEIVED, product_id: SKU-SWAGGER, zone_id: SWAGGER-A, quantity: 100}
+              receiveV2:
+                summary: Приёмка V2 с поставщиком
+                value: {event_type: PRODUCT_RECEIVED, product_id: SKU-SWAGGER, zone_id: SWAGGER-A, quantity: 100, schema_version: 2, supplier_id: SUP-001}
+              reserve:
+                summary: Зарезервировать 30 единиц в зоне A
+                value: {event_type: PRODUCT_RESERVED, product_id: SKU-SWAGGER, zone_id: SWAGGER-A, quantity: 30}
+              release:
+                summary: Снять резерв с 10 единиц в зоне A
+                value: {event_type: PRODUCT_RELEASED, product_id: SKU-SWAGGER, zone_id: SWAGGER-A, quantity: 10}
+              move:
+                summary: Переместить 20 единиц из зоны A в зону B
+                value: {event_type: PRODUCT_MOVED, product_id: SKU-SWAGGER, from_zone_id: SWAGGER-A, to_zone_id: SWAGGER-B, quantity: 20}
+              ship:
+                summary: Отгрузить 10 единиц из зоны A
+                value: {event_type: PRODUCT_SHIPPED, product_id: SKU-SWAGGER, zone_id: SWAGGER-A, quantity: 10}
+              count:
+                summary: Установить доступный остаток в зоне A
+                value: {event_type: INVENTORY_COUNTED, product_id: SKU-SWAGGER, zone_id: SWAGGER-A, counted_quantity: 80}
+              createOrder:
+                summary: Создать заказ и зарезервировать 15 единиц
+                value:
+                  event_type: ORDER_CREATED
+                  order_id: ORDER-SWAGGER
+                  items:
+                    - {product_id: SKU-SWAGGER, zone_id: SWAGGER-A, quantity: 15}
+              completeOrder:
+                summary: Завершить ORDER-SWAGGER
+                value: {event_type: ORDER_COMPLETED, order_id: ORDER-SWAGGER}
+              invalid:
+                summary: Отрицательное количество для проверки DLQ
+                value: {event_type: PRODUCT_SHIPPED, product_id: SKU-SWAGGER, zone_id: SWAGGER-A, quantity: -5}
+      responses:
+        '202':
+          description: Kafka подтвердила публикацию
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [event_id, schema_version]
+                properties:
+                  event_id: {type: string}
+                  schema_version: {type: integer, enum: [1, 2]}
+        '400':
+          description: Ошибка JSON, формата события или выбора версии
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Kafka или Schema Registry недоступны
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /health:
+    get:
+      tags: [Мониторинг]
+      operationId: getHealth
+      summary: Проверить готовность сервиса
+      description: Consumer проверяет Kafka и Cassandra. WMS проверяет Kafka.
+      servers:
+        - url: /consumer
+          description: Consumer
+        - url: /producer
+          description: WMS
+      responses:
+        '200':
+          description: Сервис готов
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, enum: [ok]}
+        '503':
+          description: Сервис временно недоступен
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, reason]
+                properties:
+                  status: {type: string, enum: [unavailable]}
+                  reason: {type: string}
+  /metrics:
+    get:
+      tags: [Мониторинг]
+      operationId: getMetrics
+      summary: Получить метрики Prometheus
+      servers:
+        - url: /consumer
+          description: Consumer
+        - url: /producer
+          description: WMS
+      responses:
+        '200':
+          description: Метрики в текстовом формате Prometheus
+          content:
+            text/plain:
+              schema:
+                type: string
+components:
+  schemas:
+    Event:
+      type: object
+      additionalProperties: false
+      required: [event_type]
+      properties:
+        event_id:
+          type: string
+          description: Идентификатор для идемпотентной обработки. При отсутствии WMS создаст UUID.
+        event_type:
+          type: string
+          enum: [PRODUCT_RECEIVED, PRODUCT_SHIPPED, PRODUCT_MOVED, PRODUCT_RESERVED, PRODUCT_RELEASED, INVENTORY_COUNTED, ORDER_CREATED, ORDER_COMPLETED]
+        occurred_at:
+          type: integer
+          format: int64
+          description: Миллисекунды Unix. По умолчанию WMS подставляет текущее время.
+        product_id: {type: string}
+        zone_id: {type: string}
+        from_zone_id: {type: string}
+        to_zone_id: {type: string}
+        order_id: {type: string}
+        quantity:
+          type: integer
+          format: int64
+          description: Consumer принимает от 1 до 1 000 000 единиц. Отрицательное значение позволяет проверить DLQ.
+        counted_quantity:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 1000000
+        items:
+          type: array
+          description: Для ORDER_CREATED укажите от 1 до 20 позиций.
+          items:
+            type: object
+            required: [product_id, zone_id, quantity]
+            additionalProperties: false
+            properties:
+              product_id: {type: string}
+              zone_id: {type: string}
+              quantity: {type: integer, format: int64, minimum: 1, maximum: 1000000}
+        schema_version: {type: integer, enum: [1, 2], default: 1}
+        supplier_id:
+          type: string
+          nullable: true
+          description: Поставщик при приёмке V2.
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}

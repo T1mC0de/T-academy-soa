@@ -1,0 +1,11 @@
+**
+!Dockerfile
+!go.mod
+!go.sum
+!cmd/
+!cmd/warehouse/
+!cmd/warehouse/*.go
+!schemas/
+!schemas/*.avsc
+!migrations/
+!migrations/*.cql

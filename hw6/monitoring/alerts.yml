@@ -1,0 +1,10 @@
+groups:
+  - name: warehouse
+    rules:
+      - alert: WarehouseConsumerLagHigh
+        expr: consumer_lag > 5
+        for: 12s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Warehouse consumer lag is above 5 on partition {{ $labels.partition }}"
